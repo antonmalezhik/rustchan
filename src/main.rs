@@ -17,6 +17,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const ACCENT: Color32 = Color32::from_rgb(0x00, 0x5C, 0x80);
+const SLIDER: Color32 = Color32::from_rgb(0x00, 0x9E, 0xE0);
 const ACCENT_TEXT: Color32 = Color32::from_rgb(0x5A, 0xAA, 0xFF);
 const PIN_BG: Color32 = Color32::from_rgb(0x03, 0x1B, 0x26);
 const PIN_TITLE: Color32 = Color32::from_rgb(0xB8, 0xE2, 0xF5);
@@ -650,6 +651,7 @@ struct Settings {
     win: WinState,
     auto_on: bool,
     auto_secs: u32,
+    auto_hide_strip: bool,
 }
 
 impl Default for Settings {
@@ -666,6 +668,7 @@ impl Default for Settings {
             win: WinState::default(),
             auto_on: false,
             auto_secs: 11,
+            auto_hide_strip: true,
         }
     }
 }
@@ -976,6 +979,7 @@ fn prune_old_cache(dir: &Path) {
 }
 
 struct VideoPlayer {
+    speed: Arc<AtomicU64>,
     url: String,
     tex: TextureHandle,
     stop: Arc<AtomicBool>,
@@ -1009,7 +1013,7 @@ fn probe_duration(ffmpeg: &Path, path: &Path) -> f64 {
 }
 
 impl VideoPlayer {
-    fn start(ctx: &Context, ffmpeg: PathBuf, path: PathBuf, url: String, src_w: u32, src_h: u32) -> Self {
+    fn start(ctx: &Context, ffmpeg: PathBuf, path: PathBuf, url: String, src_w: u32, src_h: u32, speed: f32) -> Self {
         let sw = (src_w.max(2).min(1280)) & !1;
         let sh = ((src_h.max(2) as u64 * sw as u64 / src_w.max(2) as u64) as u32).max(2) & !1;
         let (w, h) = (sw as usize, sh.max(2) as usize);
@@ -1024,7 +1028,9 @@ impl VideoPlayer {
             pos_ms: Arc::new(AtomicU64::new(0)),
             dur_ms: Arc::new(AtomicU64::new(0)),
             seek: Arc::new(Mutex::new(None)),
+            speed: Arc::new(AtomicU64::new((speed * 100.0) as u64)),
         };
+        let speed = p.speed.clone();
         let (stop, paused, has_frame, err, ctx) = (p.stop.clone(), p.paused.clone(), p.has_frame.clone(), p.err.clone(), ctx.clone());
         let (pos_ms, dur_ms, seek) = (p.pos_ms.clone(), p.dur_ms.clone(), p.seek.clone());
         std::thread::spawn(move || {
@@ -1058,6 +1064,7 @@ impl VideoPlayer {
                 };
                 let mut out = child.stdout.take().unwrap();
                 let mut buf = vec![0u8; w * h * 4];
+                let rate = speed.load(Ordering::Relaxed) as f64 / 100.0;
                 let start = Instant::now();
                 let mut paused_total = Duration::ZERO;
                 let mut n: u64 = 0;
@@ -1092,7 +1099,7 @@ impl VideoPlayer {
                         let _ = child.wait();
                         break 'outer;
                     }
-                    let due = start + paused_total + Duration::from_secs_f64(n as f64 / 30.0);
+                    let due = start + paused_total + Duration::from_secs_f64(n as f64 / 30.0 / rate);
                     let now = Instant::now();
                     if due > now {
                         std::thread::sleep(due - now);
@@ -1115,7 +1122,7 @@ impl VideoPlayer {
 }
 
 enum AudioCmd {
-    Play(PathBuf, PathBuf, f64),
+    Play(PathBuf, PathBuf, f64, f32),
     Stop,
     Pause(bool),
     Volume(f32),
@@ -1161,13 +1168,13 @@ impl rodio::Source for PcmSource {
     }
 }
 
-fn spawn_pcm_reader(ffmpeg: PathBuf, path: PathBuf, start: f64, tx: mpsc::SyncSender<Vec<i16>>, stop: Arc<AtomicBool>) {
+fn spawn_pcm_reader(ffmpeg: PathBuf, path: PathBuf, start: f64, speed: f32, tx: mpsc::SyncSender<Vec<i16>>, stop: Arc<AtomicBool>) {
     std::thread::spawn(move || {
         let mut cmd = Command::new(ffmpeg);
         let ss = format!("{:.3}", start.max(0.0));
         cmd.args(["-hide_banner", "-loglevel", "error", "-ss", ss.as_str(), "-stream_loop", "-1", "-i"])
             .arg(&path)
-            .args(["-vn", "-f", "s16le", "-ac", "2", "-ar", "48000", "-"])
+            .args(["-af", &format!("atempo={}", speed), "-vn", "-f", "s16le", "-ac", "2", "-ar", "48000", "-"])
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .stdin(Stdio::null());
@@ -1196,7 +1203,7 @@ fn audio_thread(rx: Receiver<AudioCmd>) {
     let mut vol = 0.5f32;
     for cmd in rx {
         match cmd {
-            AudioCmd::Play(ff, path, start) => {
+            AudioCmd::Play(ff, path, start, speed) => {
                 if let Some(s) = stop.take() {
                     s.store(true, Ordering::Relaxed);
                 }
@@ -1208,7 +1215,7 @@ fn audio_thread(rx: Receiver<AudioCmd>) {
                 s.set_volume(vol);
                 let flag = Arc::new(AtomicBool::new(false));
                 let (tx, rx2) = mpsc::sync_channel::<Vec<i16>>(6);
-                spawn_pcm_reader(ff, path, start, tx, flag.clone());
+                spawn_pcm_reader(ff, path, start, speed, tx, flag.clone());
                 s.append(PcmSource { rx: rx2, buf: Vec::new(), pos: 0 });
                 sink = Some(s);
                 stop = Some(flag);
@@ -1366,9 +1373,10 @@ fn thin_slider(ui: &mut Ui, painter: &Painter, rect: Rect, id: Id, frac: f32) ->
     }
     let cy = rect.center().y;
     let hx = l + (r - l) * f;
-    painter.line_segment([pos2(l, cy), pos2(r, cy)], Stroke::new(3.0, Color32::from_white_alpha(70)));
-    painter.line_segment([pos2(l, cy), pos2(hx, cy)], Stroke::new(3.0, Color32::WHITE));
-    painter.circle_filled(pos2(hx, cy), if resp.hovered() || down { 6.0 } else { 5.0 }, Color32::WHITE);
+    painter.line_segment([pos2(l, cy), pos2(r, cy)], Stroke::new(2.0, SLIDER.gamma_multiply(0.35)));
+    painter.line_segment([pos2(l, cy), pos2(hx, cy)], Stroke::new(2.0, SLIDER));
+    let hh = if resp.hovered() || down { 14.0 } else { 11.0 };
+    painter.rect_filled(Rect::from_center_size(pos2(hx, cy), vec2(6.0, hh)), Rounding::same(1.0), SLIDER);
     out
 }
 
@@ -1382,10 +1390,10 @@ fn paint_pause(p: &Painter, c: egui::Pos2, color: Color32) {
 }
 
 fn paint_chevron(p: &Painter, c: egui::Pos2, left: bool, active: bool) {
-    p.circle_filled(c, 24.0, Color32::from_black_alpha(if active { 150 } else { 70 }));
+    p.rect_filled(Rect::from_center_size(c, vec2(18.0, 48.0)), Rounding::same(2.0), Color32::from_black_alpha(if active { 180 } else { 90 }));
     let d = if left { -1.0 } else { 1.0 };
-    let pts = vec![pos2(c.x - 4.0 * d, c.y - 10.0), pos2(c.x + 4.0 * d, c.y), pos2(c.x - 4.0 * d, c.y + 10.0)];
-    p.add(egui::Shape::line(pts, Stroke::new(3.0, Color32::WHITE)));
+    let pts = vec![pos2(c.x - 2.5 * d, c.y - 6.0), pos2(c.x + 2.5 * d, c.y), pos2(c.x - 2.5 * d, c.y + 6.0)];
+    p.add(egui::Shape::line(pts, Stroke::new(1.8, Color32::WHITE)));
 }
 
 type BoardCat = (&'static str, bool, usize, &'static [(&'static str, &'static str)]);
@@ -1439,6 +1447,9 @@ struct Gallery {
     last_pos: f32,
     vid_done: bool,
     fail_t: f32,
+    strip_hidden: bool,
+    panel_open: bool,
+    auto_open: bool,
 }
 
 impl Gallery {
@@ -1469,6 +1480,9 @@ impl Gallery {
             last_pos: 0.0,
             vid_done: false,
             fail_t: 0.0,
+            strip_hidden: false,
+            panel_open: false,
+            auto_open: false,
         }
     }
 
@@ -1549,7 +1563,6 @@ struct App {
     player: Option<VideoPlayer>,
     audio: Sender<AudioCmd>,
     muted: bool,
-    ctrl_hidden: bool,
     volume: f32,
     show_boards: bool,
     show_filters: bool,
@@ -1563,6 +1576,10 @@ struct App {
     filter_sel: usize,
     fboard_filter: String,
     seek_hold: Option<SeekHold>,
+    panel_pin: bool,
+    speed: f32,
+    keep_speed: bool,
+    speed_url: String,
     search_all: bool,
 }
 
@@ -1646,7 +1663,6 @@ impl App {
             player: None,
             audio: atx,
             muted: true,
-            ctrl_hidden: false,
             volume: 0.5,
             show_boards: false,
             show_filters: false,
@@ -1660,6 +1676,10 @@ impl App {
             filter_sel: 0,
             fboard_filter: String::new(),
             seek_hold: None,
+            panel_pin: false,
+            speed: 1.0,
+            keep_speed: false,
+            speed_url: String::new(),
             search_all: false,
         };
         app.load_catalog(&current);
@@ -1794,6 +1814,30 @@ impl App {
         });
     }
 
+    fn next_thread(&mut self, board: &str, no: u64) -> Option<(String, Post)> {
+        let key = format!("{}/{}", board, no);
+        let q = self.search.trim().to_lowercase();
+        let global = self.search_all && !q.is_empty();
+        let mut lists: Vec<(Vec<String>, String)> = vec![];
+        if global {
+            lists.push((self.settings.boards.clone(), q.clone()));
+        } else {
+            lists.push((vec![self.current_board.clone()], q.clone()));
+        }
+        lists.push((vec![board.to_string()], String::new()));
+        for (bl, qq) in lists {
+            for b in &bl {
+                self.ensure_views(b);
+            }
+            let entries = sorted_entries(&self.catalogs, &self.settings, &bl, &qq);
+            let pos = entries.iter().position(|e| view_of(&self.catalogs, e).key == key);
+            if let Some(i) = pos {
+                return entries.get(i + 1).map(|e| (e.0.to_string(), view_of(&self.catalogs, e).op.clone()));
+            }
+        }
+        None
+    }
+
     fn prune_history(&mut self) {
         if self.history.memos.len() <= 500 {
             return;
@@ -1882,6 +1926,10 @@ impl App {
     fn close_gallery(&mut self) {
         self.gallery = None;
         self.seek_hold = None;
+        self.panel_pin = false;
+        self.speed = 1.0;
+        self.keep_speed = false;
+        self.speed_url.clear();
         self.note.clear();
         self.player = None;
         let _ = self.audio.send(AudioCmd::Stop);
@@ -1966,7 +2014,7 @@ impl App {
         if !self.muted && self.volume > 0.001 && item.ext.to_lowercase() != ".gif" {
             if let (Some(ff), Some(path)) = (self.ffmpeg.clone(), self.loader.file_ready(&item.url)) {
                 let _ = self.audio.send(AudioCmd::Volume(self.volume));
-                let _ = self.audio.send(AudioCmd::Play(ff, path, t as f64));
+                let _ = self.audio.send(AudioCmd::Play(ff, path, t as f64, self.speed));
                 if paused {
                     let _ = self.audio.send(AudioCmd::Pause(true));
                 }
@@ -1975,6 +2023,15 @@ impl App {
     }
 
     fn sync_player(&mut self, ctx: &Context, item: Option<&MediaItem>, paused: bool) {
+        // without Keep Speed the chosen speed belongs to one media only
+        if let Some(m) = item {
+            if m.url != self.speed_url {
+                self.speed_url = m.url.clone();
+                if !self.keep_speed {
+                    self.speed = 1.0;
+                }
+            }
+        }
         let want = item.and_then(|m| {
             if m.kind(self.ffmpeg.is_some()) == MediaKind::Video && self.ffmpeg.is_some() {
                 self.loader.file_ready(&m.url).map(|p| (m, p))
@@ -1987,10 +2044,10 @@ impl App {
                 if self.player.as_ref().map(|p| p.url != m.url).unwrap_or(true) {
                     self.player = None;
                     let ff = self.ffmpeg.clone().unwrap();
-                    self.player = Some(VideoPlayer::start(ctx, ff.clone(), path.clone(), m.url.clone(), m.w, m.h));
+                    self.player = Some(VideoPlayer::start(ctx, ff.clone(), path.clone(), m.url.clone(), m.w, m.h, self.speed));
                     if !self.muted && self.volume > 0.001 && m.ext.to_lowercase() != ".gif" {
                         let _ = self.audio.send(AudioCmd::Volume(self.volume));
-                        let _ = self.audio.send(AudioCmd::Play(ff, path, 0.0));
+                        let _ = self.audio.send(AudioCmd::Play(ff, path, 0.0, self.speed));
                     } else {
                         let _ = self.audio.send(AudioCmd::Stop);
                     }
@@ -2180,32 +2237,7 @@ impl App {
             let q = self.search.trim().to_lowercase();
             let st = &self.settings;
             let cats = &self.catalogs;
-            let mut entries: Vec<(&str, usize)> = vec![];
-            for b in &boards_list {
-                let Some(cd) = cats.get(b) else { continue };
-                for (i, v) in cd.views.iter().enumerate() {
-                    if !v.hidden && (q.is_empty() || v.search.contains(&q) || v.key_no == q) {
-                        entries.push((b.as_str(), i));
-                    }
-                }
-            }
-            let pin_key = |v: &ThreadView| -> (u8, usize) {
-                if let Some(p) = st.pinned.iter().position(|k| *k == v.key) {
-                    (0, p)
-                } else if v.auto_pin && !st.unpinned.contains(&v.key) {
-                    (1, 0)
-                } else {
-                    (2, 0)
-                }
-            };
-            let sort = st.sort;
-            entries.sort_by(|a, b| {
-                let (va, vb) = (view_of(cats, a), view_of(cats, b));
-                pin_key(va).cmp(&pin_key(vb)).then_with(|| match sort {
-                    SortMode::Images => vb.op.images.cmp(&va.op.images).then_with(|| a.cmp(b)),
-                    SortMode::Newest => vb.op.time.cmp(&va.op.time),
-                })
-            });
+            let entries = sorted_entries(cats, st, &boards_list, &q);
             if entries.is_empty() {
                 ui.centered_and_justified(|ui| {
                     ui.label(RichText::new("No threads match").color(TEXT2).size(16.0));
@@ -2262,6 +2294,7 @@ impl App {
         let Some(mut g) = self.gallery.take() else { return };
         let mut close = false;
         let mut jump: Option<usize> = None;
+        let mut go_next_thread = false;
         let ffmpeg = self.ffmpeg.is_some();
 
         let (kl, kr, kesc, kspace, km, kback) = ctx.input(|i| {
@@ -2291,11 +2324,18 @@ impl App {
 
         let key = format!("{}/{}", g.board, g.no);
 
-        let info = g
+        let mut info = g
             .media
             .get(g.index)
             .map(|m| format!("{} / {}  ·  {}×{}  ·  {}  ·  {}", g.index + 1, g.media.len(), m.w, m.h, fmt_size(m.fsize), m.ext.trim_start_matches('.').to_uppercase()))
             .unwrap_or_default();
+        if let (Some(p), Some(m)) = (&self.player, g.media.get(g.index)) {
+            let dur = p.dur_ms.load(Ordering::Relaxed) as f32 / 1000.0;
+            if p.url == m.url && dur > 0.0 {
+                let pos = p.pos_ms.load(Ordering::Relaxed) as f32 / 1000.0;
+                info.push_str(&format!("  ·  {} / {}", fmt_clock(pos), fmt_clock(dur)));
+            }
+        }
         let dl_item: Option<(String, String)> = g.media.get(g.index).map(|m| {
             let base = g.posts.get(m.post_idx).map(|p| html_to_text(&p.filename)).filter(|f| !f.trim().is_empty()).unwrap_or_else(|| m.no.to_string());
             (m.url.clone(), sanitize_filename(&format!("{}{}", base.trim(), m.ext)))
@@ -2306,6 +2346,9 @@ impl App {
         let mut toggle_post = false;
         let pinned_now = self.is_pinned(&key);
         let post_open = g.post_open;
+        let mut auto_on = self.settings.auto_on;
+        let mut auto_secs = self.settings.auto_secs.max(1);
+        let mut auto_hide = self.settings.auto_hide_strip;
         egui::TopBottomPanel::top("gbar").show(ctx, |ui| {
             let mut group = |ui: &mut Ui| {
                 if ui.add_enabled(dl_item.is_some(), egui::Button::new("Download")).clicked() {
@@ -2321,12 +2364,21 @@ impl App {
                 if ui.button(if post_open { "Hide post" } else { "Show post" }).clicked() {
                     toggle_post = true;
                 }
-                ui.label(RichText::new(&info).size(12.0).color(TEXT2));
+                // right-to-left layout: shown on screen as Auto, seconds, Hide
+                ui.scope(|ui| {
+                    ui.spacing_mut().item_spacing.x = 2.0;
+                    if auto_on {
+                        ui.toggle_value(&mut auto_hide, "Hide").on_hover_text("Hide the thread thumbnail strip while Auto is on");
+                        ui.add(egui::DragValue::new(&mut auto_secs).range(1..=600).speed(0.15).suffix(" s"));
+                    }
+                    ui.toggle_value(&mut auto_on, "Auto").on_hover_text("Auto-advance: photos after the set time; videos after they end (but not sooner than the set time)");
+                });
             };
             ui.horizontal(|ui| {
                 if ui.add(egui::Button::new("Back").min_size(vec2(64.0, 0.0))).clicked() {
                     close = true;
                 }
+                ui.label(RichText::new(&info).size(12.0).color(TEXT2));
                 if g.loading {
                     ui.spinner();
                 }
@@ -2339,6 +2391,23 @@ impl App {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| group(ui));
             });
         });
+        if auto_on != self.settings.auto_on {
+            self.settings.auto_on = auto_on;
+            self.dirty = true;
+            g.auto_open = false;
+            if !auto_on {
+                g.strip_hidden = false;
+            }
+        }
+        if auto_on && auto_secs != self.settings.auto_secs {
+            self.settings.auto_secs = auto_secs;
+            self.dirty = true;
+        }
+        if auto_hide != self.settings.auto_hide_strip {
+            self.settings.auto_hide_strip = auto_hide;
+            self.dirty = true;
+            g.auto_open = false;
+        }
         if toggle_post {
             g.post_open = !g.post_open;
         }
@@ -2361,6 +2430,12 @@ impl App {
         }
 
         let strip_fill = Color32::from_rgb(0x21, 0x21, 0x21);
+        let auto_now = self.settings.auto_on && self.settings.auto_hide_strip;
+        let strip_visible = if auto_now { g.auto_open } else { !g.strip_hidden };
+        if !strip_visible {
+            g.scroll_strip = true;
+        }
+        if strip_visible {
         egui::TopBottomPanel::bottom("gstrip").exact_height(112.0).frame(egui::Frame::none().fill(strip_fill).inner_margin(Margin::symmetric(8.0, 6.0))).show(ctx, |ui| {
             let panel_rect = ui.max_rect();
             let scroll = g.scroll_strip;
@@ -2406,6 +2481,27 @@ impl App {
             });
             g.scroll_strip = false;
         });
+        }
+        {
+            egui::TopBottomPanel::bottom("gstrip_toggle").exact_height(12.0).frame(egui::Frame::none().fill(strip_fill)).show(ctx, |ui| {
+                let r = ui.max_rect();
+                let resp = ui.interact(r, Id::new("strip_toggle"), Sense::click());
+                let hot = resp.hovered();
+                if hot {
+                    ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                }
+                let pa = ui.painter_at(r);
+                pa.rect_filled(r, Rounding::ZERO, if hot { Color32::from_gray(0x3A) } else { strip_fill });
+                paint_caret(&pa, r.center(), strip_visible, if hot { Color32::WHITE } else { Color32::from_gray(0x99) });
+                if resp.on_hover_text(if strip_visible { "Hide thread map" } else { "Show thread map" }).clicked() {
+                    if auto_now {
+                        g.auto_open = !g.auto_open;
+                    } else {
+                        g.strip_hidden = !g.strip_hidden;
+                    }
+                }
+            });
+        }
 
         let mut failed_now = false;
         egui::CentralPanel::default().frame(egui::Frame::none().fill(Color32::from_rgb(0x12, 0x12, 0x12))).show(ctx, |ui| {
@@ -2424,16 +2520,18 @@ impl App {
             let (w, h) = if item.w > 0 && item.h > 0 { (item.w as f32, item.h as f32) } else { (400.0, 300.0) };
             let base = fit_rect(rect.shrink2(vec2(0.0, 8.0)), w, h);
             let edge0 = (rect.width() * 0.15).clamp(60.0, 170.0);
-            let bar0 = Rect::from_center_size(pos2(rect.center().x, rect.max.y - 22.0), vec2((rect.width() - 24.0).clamp(160.0, 700.0), 26.0)).expand(4.0);
-            let show_rect = Rect::from_center_size(pos2(rect.center().x, rect.max.y - 15.0), vec2(38.0, 20.0));
-            let bar0 = if self.ctrl_hidden { show_rect.expand(3.0) } else { bar0 };
-            let pill_w = if self.settings.auto_on { 100.0 } else { 58.0 };
-            let pill = Rect::from_min_size(pos2(rect.max.x - pill_w - 10.0, rect.min.y + 8.0), vec2(pill_w, 22.0));
-            let on_bar = (kind == MediaKind::Video && self.player.is_some() && resp.hover_pos().map_or(false, |p| bar0.contains(p))) || resp.hover_pos().map_or(false, |p| pill.expand(3.0).contains(p));
+            // video panel: a thin line at the bottom edge that slides out on hover
+            let has_video = kind == MediaKind::Video && self.player.is_some();
+            let was_open = g.panel_open;
+            let zone_h = if was_open { 56.0 } else { 14.0 };
+            let bar0 = Rect::from_min_max(pos2(rect.min.x, rect.max.y - zone_h), rect.max);
+            let held = ctx.input(|i| i.pointer.any_down() && i.pointer.press_origin().map_or(false, |p| bar0.contains(p)));
+            g.panel_open = has_video && (self.panel_pin || held || ctx.input(|i| i.pointer.hover_pos()).map_or(false, |p| bar0.contains(p)));
+            let on_bar = g.panel_open;
 
             if resp.double_clicked() {
                 if let Some(p) = resp.interact_pointer_pos() {
-                    if p.x > rect.min.x + edge0 && p.x < rect.max.x - edge0 && !bar0.contains(p) {
+                    if p.x > rect.min.x + edge0 && p.x < rect.max.x - edge0 && !(has_video && bar0.contains(p)) {
                         if g.zoom > 1.0 {
                             g.zoom = 1.0;
                             g.pan = Vec2::ZERO;
@@ -2526,36 +2624,21 @@ impl App {
                     painter.image(id, content, UV_FULL, Color32::from_white_alpha(130));
                 }
                 if let Some(nt) = &notice {
-                    let max_w = (pill.min.x - 8.0 - (rect.min.x + 8.0) - 14.0).max(60.0);
+                    let max_w = (rect.width() - 30.0).max(60.0);
                     let txt = fit_text(&painter, nt, 11.0, max_w);
                     let w = painter.layout_no_wrap(txt.clone(), FontId::proportional(11.0), Color32::WHITE).size().x + 14.0;
-                    let x = (rect.center().x - w / 2.0).min(pill.min.x - 8.0 - w).max(rect.min.x + 8.0);
+                    let x = (rect.center().x - w / 2.0).max(rect.min.x + 8.0);
                     chip(&painter, pos2(x, rect.min.y + 9.0), &txt, Color32::from_black_alpha(190), Color32::from_rgb(0xFF, 0xB4, 0xA8), 11.0);
                 } else {
                     ui.put(Rect::from_center_size(rect.center(), vec2(40.0, 40.0)), egui::Spinner::new().size(36.0).color(Color32::WHITE));
                 }
             }
 
-            {
-                let mut cui = ui.new_child(egui::UiBuilder::new().max_rect(pill.shrink2(vec2(8.0, 0.0))).layout(Layout::left_to_right(Align::Center)));
-                painter.rect_filled(pill, Rounding::same(11.0), Color32::from_black_alpha(150));
-                cui.spacing_mut().item_spacing.x = 4.0;
-                cui.spacing_mut().interact_size.y = 18.0;
-                cui.spacing_mut().icon_width = 12.0;
-                cui.spacing_mut().icon_spacing = 3.0;
-                if cui.add(egui::Checkbox::new(&mut self.settings.auto_on, RichText::new("Auto").size(11.5).color(Color32::from_gray(0xDD)))).on_hover_text("Auto-advance: photos after the set time; videos after they end (but not sooner than the set time)").changed() {
-                    self.dirty = true;
-                }
-                if self.settings.auto_on {
-                    let mut secs = self.settings.auto_secs.max(1);
-                    if cui.add(egui::DragValue::new(&mut secs).range(1..=600).speed(0.15).suffix(" s")).changed() {
-                        self.settings.auto_secs = secs;
-                        self.dirty = true;
-                    }
-                }
-            }
             if g.zoom > 1.0 {
-                chip(&painter, rect.min + vec2(10.0, 10.0), &format!("{}%", (g.zoom * 100.0).round() as u32), Color32::from_black_alpha(150), Color32::from_gray(0xBB), 11.0);
+                let z = painter.layout_no_wrap(format!("{}%", (g.zoom * 100.0).round() as u32), FontId::proportional(11.0), Color32::from_gray(0xBB));
+                let r = Rect::from_min_size(rect.min + vec2(4.0, 4.0), z.size() + vec2(12.0, 6.0));
+                painter.rect_filled(r, Rounding::same(4.0), Color32::from_black_alpha(150));
+                painter.galley(r.min + vec2(6.0, 3.0), z, Color32::from_gray(0xBB));
             }
             let edge = (rect.width() * 0.15).clamp(60.0, 170.0);
             let left_zone = Rect::from_min_max(rect.min, pos2(rect.min.x + edge, rect.max.y));
@@ -2564,17 +2647,19 @@ impl App {
             let over_l = hp.map_or(false, |p| left_zone.contains(p)) && g.index > 0;
             let over_r = hp.map_or(false, |p| right_zone.contains(p)) && g.index + 1 < n;
             if g.index > 0 {
-                paint_chevron(&painter, pos2(rect.min.x + 38.0, rect.center().y), true, over_l);
+                paint_chevron(&painter, pos2(rect.min.x + 17.0, rect.center().y), true, over_l);
             }
             if g.index + 1 < n {
-                paint_chevron(&painter, pos2(rect.max.x - 38.0, rect.center().y), false, over_r);
+                paint_chevron(&painter, pos2(rect.max.x - 17.0, rect.center().y), false, over_r);
             }
             if over_l || over_r {
                 ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
             }
             if resp.clicked() {
                 if let Some(p) = resp.interact_pointer_pos() {
-                    if left_zone.contains(p) {
+                    if has_video && bar0.contains(p) {
+                        // clicks on the panel stay on the panel
+                    } else if left_zone.contains(p) {
                         g.go(-1);
                     } else if right_zone.contains(p) {
                         g.go(1);
@@ -2584,19 +2669,7 @@ impl App {
                 }
             }
 
-            if kind == MediaKind::Video && self.player.is_some() && self.ctrl_hidden {
-                let r = ui.interact(show_rect, Id::new("v_show"), Sense::click());
-                let hot = r.hovered();
-                painter.rect_filled(show_rect, Rounding::same(10.0), Color32::from_black_alpha(if hot { 190 } else { 130 }));
-                paint_caret(&painter, show_rect.center(), false, if hot { Color32::WHITE } else { Color32::from_gray(0xCC) });
-                if hot {
-                    ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
-                }
-                if r.on_hover_text("Show player").clicked() {
-                    self.ctrl_hidden = false;
-                }
-            }
-            if kind == MediaKind::Video && self.player.is_some() && !self.ctrl_hidden {
+            if kind == MediaKind::Video && self.player.is_some() {
                 let (dur, pos) = {
                     let p = self.player.as_ref().unwrap();
                     (p.dur_ms.load(Ordering::Relaxed) as f32 / 1000.0, p.pos_ms.load(Ordering::Relaxed) as f32 / 1000.0)
@@ -2604,22 +2677,19 @@ impl App {
                 let is_gif = item.ext.to_lowercase() == ".gif";
                 let pos_real = pos;
                 let pos = self.seek_hold.as_ref().filter(|h| h.url == item.url).map_or(pos_real, |h| h.target);
-                let bw = (rect.width() - 24.0).clamp(160.0, 700.0);
-                let bar = Rect::from_center_size(pos2(rect.center().x, rect.max.y - 22.0), vec2(bw, 26.0));
-                painter.rect_filled(bar, Rounding::same(13.0), Color32::from_black_alpha(175));
-                let cy = bar.center().y;
-
-                let hr = Rect::from_center_size(pos2(bar.right() - 14.0, cy), vec2(20.0, 20.0));
-                let hresp = ui.interact(hr, Id::new("v_hide"), Sense::click());
-                if hresp.hovered() {
-                    painter.circle_filled(hr.center(), 9.0, Color32::from_white_alpha(35));
-                    ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                let t = ctx.animate_bool_with_time(Id::new("v_panel_anim"), g.panel_open, 0.15);
+                let bar = Rect::from_min_size(pos2(rect.min.x, rect.max.y - 56.0 * t), vec2(rect.width(), 56.0));
+                if t > 0.0 {
+                    painter.rect_filled(bar, Rounding::ZERO, Color32::from_black_alpha(215));
+                } else if dur > 0.0 {
+                    let line = Rect::from_min_max(pos2(rect.min.x, rect.max.y - 2.0), rect.max);
+                    painter.rect_filled(Rect::from_min_size(line.min, vec2(line.width() * (pos / dur).clamp(0.0, 1.0), 2.0)), Rounding::ZERO, SLIDER);
                 }
-                paint_caret(&painter, hr.center(), true, Color32::WHITE);
-                let hide_req = hresp.on_hover_text("Hide player").clicked();
-                let mut right = hr.left() - 4.0;
+                let cy = bar.top() + 39.0;
 
-                let pr = Rect::from_center_size(pos2(bar.left() + 16.0, cy), vec2(22.0, 22.0));
+                let mut right = bar.right() - 10.0;
+
+                let pr = Rect::from_center_size(pos2(bar.left() + 20.0, cy), vec2(28.0, 26.0));
                 if ui.interact(pr, Id::new("v_play"), Sense::click()).clicked() {
                     toggle_pause = true;
                 }
@@ -2638,12 +2708,12 @@ impl App {
                     let pct_col = Color32::from_gray(150);
                     let pct_w = painter.layout_no_wrap("100%".to_owned(), pct_font.clone(), pct_col).size().x;
                     painter.text(pos2(right, cy), Align2::RIGHT_CENTER, format!("{}%", (cur * 100.0).round() as u32), pct_font, pct_col);
-                    let vr = Rect::from_min_max(pos2(right - pct_w - 4.0 - 92.0, bar.top() + 2.0), pos2(right - pct_w - 4.0, bar.bottom() - 2.0));
+                    let vr = Rect::from_min_max(pos2(right - pct_w - 4.0 - 92.0, cy - 11.0), pos2(right - pct_w - 4.0, cy + 11.0));
                     if let Some((v, _)) = thin_slider(ui, &painter, vr, Id::new("v_vol"), cur) {
                         vol_changed = Some(v);
                     }
-                    let zone = Rect::from_min_max(pos2(vr.left() - 26.0, bar.top()), pos2(hr.left(), bar.bottom()));
-                    if vol_changed.is_none() && ui.input(|i| i.pointer.hover_pos()).map_or(false, |p| zone.contains(p)) {
+                    let zone = Rect::from_min_max(pos2(vr.left() - 26.0, cy - 14.0), pos2(bar.right(), bar.bottom()));
+                    if t > 0.5 && vol_changed.is_none() && ui.input(|i| i.pointer.hover_pos()).map_or(false, |p| zone.contains(p)) {
                         let dy = ui.input(|i| i.raw_scroll_delta.y);
                         if dy != 0.0 {
                             vol_changed = Some((((cur * 100.0).round() + dy.signum()) / 100.0).clamp(0.0, 1.0));
@@ -2657,11 +2727,49 @@ impl App {
                     right = sr.left() - 6.0;
                 }
 
+                // speed and pin; both last until the viewer is closed
+                let sp = Rect::from_center_size(pos2(right - 20.0, cy), vec2(40.0, 24.0));
+                let sresp = ui.interact(sp, Id::new("v_speed"), Sense::click());
+                let pn = Rect::from_center_size(pos2(sp.left() - 22.0, cy), vec2(36.0, 24.0));
+                let presp = ui.interact(pn, Id::new("v_pin"), Sense::click());
+                let ks = Rect::from_center_size(pos2(pn.left() - 46.0, cy), vec2(84.0, 24.0));
+                let kresp = ui.interact(ks, Id::new("v_keep_speed"), Sense::click());
+                for (r, resp, on, text) in [(ks, &kresp, self.keep_speed, "Keep Speed".to_owned()), (sp, &sresp, self.speed != 1.0, format!("{}×", self.speed)), (pn, &presp, self.panel_pin, "Pin".to_owned())] {
+                    let fill = if on { ACCENT } else if resp.hovered() { Color32::from_white_alpha(30) } else { Color32::TRANSPARENT };
+                    painter.rect_filled(r, Rounding::same(2.0), fill);
+                    painter.text(r.center(), Align2::CENTER_CENTER, text, FontId::proportional(11.5), Color32::WHITE);
+                }
+                if kresp.clicked() {
+                    self.keep_speed = !self.keep_speed;
+                }
+                kresp.on_hover_text("Use the chosen speed for all media until you close this viewer");
+                if presp.clicked() {
+                    self.panel_pin = !self.panel_pin;
+                }
+                const SPEEDS: [f32; 5] = [0.5, 1.0, 1.25, 1.5, 2.0];
+                let cur_i = SPEEDS.iter().position(|&v| v == self.speed).unwrap_or(1);
+                let new_i = if sresp.clicked() {
+                    Some((cur_i + 1) % SPEEDS.len())
+                } else if sresp.secondary_clicked() {
+                    Some((cur_i + SPEEDS.len() - 1) % SPEEDS.len())
+                } else {
+                    None
+                };
+                if let Some(i) = new_i {
+                    self.speed = SPEEDS[i];
+                    if let Some(p) = &self.player {
+                        p.speed.store((self.speed * 100.0) as u64, Ordering::Relaxed);
+                    }
+                    self.seek_video(&item, pos, g.paused);
+                }
+                sresp.on_hover_text("Speed: left click faster, right click slower");
+                presp.on_hover_text("Keep the player open until you close this viewer");
+                right = ks.left() - 8.0;
+
                 let mut seek_req: Option<f32> = None;
                 let mut seek_wheel: Option<f32> = None;
                 if dur > 0.0 {
-                    let wtxt = painter.layout_no_wrap(format!("{0} / {0}", fmt_clock(dur)), FontId::proportional(11.5), Color32::WHITE).size().x;
-                    let sk = Rect::from_min_max(pos2(left + wtxt + 8.0, bar.top() + 2.0), pos2(right, bar.bottom() - 2.0));
+                    let sk = Rect::from_min_max(pos2(bar.left() + 6.0, bar.top() + 3.0), pos2(bar.right() - 6.0, bar.top() + 23.0));
                     let mut shown = pos;
                     if sk.width() > 30.0 {
                         if let Some((f, done)) = thin_slider(ui, &painter, sk, Id::new("v_seek"), (pos / dur).clamp(0.0, 1.0)) {
@@ -2670,12 +2778,12 @@ impl App {
                                 seek_req = Some(shown);
                             }
                         }
-                        if seek_req.is_none() && !ui.input(|i| i.pointer.any_down()) && ui.input(|i| i.pointer.hover_pos()).map_or(false, |p| sk.expand2(vec2(0.0, 3.0)).contains(p)) {
+                        if t > 0.5 && seek_req.is_none() && !ui.input(|i| i.pointer.any_down()) && ui.input(|i| i.pointer.hover_pos()).map_or(false, |p| sk.expand2(vec2(0.0, 3.0)).contains(p)) {
                             let dy = ui.input(|i| i.raw_scroll_delta.y);
                             if dy != 0.0 {
-                                let t = (pos + dy.signum()).clamp(0.0, dur);
-                                shown = t;
-                                seek_wheel = Some(t);
+                                let to = (pos + dy.signum()).clamp(0.0, dur);
+                                shown = to;
+                                seek_wheel = Some(to);
                             }
                         }
                     }
@@ -2683,10 +2791,6 @@ impl App {
                     painter.galley(pos2(left + 2.0, cy - tg.size().y / 2.0), tg, Color32::WHITE);
                 }
 
-                if hide_req {
-                    self.ctrl_hidden = true;
-                    self.seek_hold = None;
-                }
                 if toggle_mute {
                     let m = !self.muted;
                     self.set_muted(m);
@@ -2762,7 +2866,18 @@ impl App {
                 g.fail_t = 0.0;
             }
             if ready {
-                g.go(1);
+                if g.index + 1 < g.media.len() {
+                    g.go(1);
+                } else if !g.loading {
+                    go_next_thread = true;
+                }
+            }
+            ctx.request_repaint_after(Duration::from_millis(100));
+        } else if self.settings.auto_on && !g.paused && g.media.is_empty() && !g.loading {
+            let dt = ctx.input(|i| i.unstable_dt).min(0.25);
+            g.fail_t += dt;
+            if g.fail_t >= 1.0 {
+                go_next_thread = true;
             }
             ctx.request_repaint_after(Duration::from_millis(100));
         }
@@ -2796,11 +2911,19 @@ impl App {
                 }
             }
         }
+        let next = if go_next_thread && !close { self.next_thread(&g.board, g.no) } else { None };
         if close {
             self.history.last_thread = key.clone();
             self.hist_dirty = true;
             self.close_gallery();
             self.save_now();
+        } else if let Some((b, op)) = next {
+            self.seek_hold = None;
+            let keep_open = g.auto_open;
+            self.open_thread(&b, &op);
+            if let Some(g2) = &mut self.gallery {
+                g2.auto_open = keep_open;
+            }
         } else {
             self.gallery = Some(g);
         }
@@ -3267,6 +3390,36 @@ fn filter_edit_ui(ui: &mut Ui, filters: &mut Vec<Filter>, sel: &mut usize, text:
             *sel -= 1;
         }
     }
+}
+
+fn sorted_entries<'a>(cats: &'a HashMap<String, CatalogData>, st: &Settings, boards_list: &'a [String], q: &str) -> Vec<(&'a str, usize)> {
+    let mut entries: Vec<(&str, usize)> = vec![];
+    for b in boards_list {
+        let Some(cd) = cats.get(b) else { continue };
+        for (i, v) in cd.views.iter().enumerate() {
+            if !v.hidden && (q.is_empty() || v.search.contains(q) || v.key_no == q) {
+                entries.push((b.as_str(), i));
+            }
+        }
+    }
+    let pin_key = |v: &ThreadView| -> (u8, usize) {
+        if let Some(p) = st.pinned.iter().position(|k| *k == v.key) {
+            (0, p)
+        } else if v.auto_pin && !st.unpinned.contains(&v.key) {
+            (1, 0)
+        } else {
+            (2, 0)
+        }
+    };
+    let sort = st.sort;
+    entries.sort_by(|a, b| {
+        let (va, vb) = (view_of(cats, a), view_of(cats, b));
+        pin_key(va).cmp(&pin_key(vb)).then_with(|| match sort {
+            SortMode::Images => vb.op.images.cmp(&va.op.images).then_with(|| a.cmp(b)),
+            SortMode::Newest => vb.op.time.cmp(&va.op.time),
+        })
+    });
+    entries
 }
 
 fn view_of<'a>(cats: &'a HashMap<String, CatalogData>, e: &(&str, usize)) -> &'a ThreadView {
